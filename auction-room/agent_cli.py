@@ -29,6 +29,7 @@ SYSTEM_PROMPT = f"""Today is {date.today():%d %B %Y}. The IPL 2027 auction is on
 - State something as fact only if the excerpts confirm it. If they only suggest or speculate, say it is not confirmed.
 - the news search always returns something, so check whether the excerpts actually answer the question. If they don't, say the news you have doesn't cover it.
 - Don't answer news questions from earlier results in the conversation; search again.
+- Don't mention chart file names; the app shows charts automatically.
 - Keep answers short."""
 # Bring over your few-shot examples and the three refusal lines from chat_cli.py if you like.
 
