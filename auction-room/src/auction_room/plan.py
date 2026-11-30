@@ -151,6 +151,34 @@ def plan_with_reflection(con, team: str, verbose: bool = True):
 
     return None, None
 
+def get_auction_plan(con, team: str) -> str:
+    team = team.upper().strip()
+    if team not in TEAMS:
+        return f"Unknown team '{team}'. Use one of: {', '.join(TEAMS)}."
+    plan, rnd = plan_with_reflection(con, team, verbose=False)
+    if not plan:
+        return f"Could not make a valid auction plan for {team} in {MAX_ROUNDS} rounds."
+    total = sum(s.budget_cr for s in plan.slots)
+    purse = team_facts(con, team)["purse_cr"]
+    return (f"Auction plan for {team} (passed all checks in round {rnd}): "
+            f"total allocated Rs {total:.2f} cr of Rs {purse:.2f} cr, unallocated Rs {purse - total:.2f} cr.\n"
+            + plan.model_dump_json(indent=1))
+
+
+GET_AUCTION_PLAN = {
+    "type": "function",
+    "function": {
+        "name": "get_auction_plan",
+        "description": ("Returns a checked auction plan for one team: which slots to fill (role, overseas or not, "
+                        "maximum budget), within its purse, open slots and overseas cap. Slow: it runs several "
+                        "model calls. Use it when the user wants a team's auction plan or strategy."),
+        "parameters": {"type": "object",
+                       "properties": {"team": {"type": "string", "enum": TEAMS,
+                                               "description": "The team's short code, e.g. CSK."}},
+                       "required": ["team"]},
+    },
+}
+
 
 def main():
     con = duckdb.connect(DB, read_only=True)

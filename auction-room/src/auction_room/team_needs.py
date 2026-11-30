@@ -100,7 +100,7 @@ def get_team_needs(con, team: str) -> str:
         f"overseas: {overseas}/{OVERSEAS_MAX} (overseas slots left: {OVERSEAS_MAX - overseas})",
         f"Roles judged from IPL seasons {RECENT_FROM} onward; uncapped players have no workload yet.",
         "ROLE GAPS: " + ("; ".join(gaps) if gaps else "none"),
-        "SQUAD:",
+        "CURRENT SQUAD (already at this team; NOT auction targets):",
         *lines,
     ])
 
