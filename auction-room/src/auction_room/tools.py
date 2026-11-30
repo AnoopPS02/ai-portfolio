@@ -115,13 +115,15 @@ from auction_room.scout import GET_SCOUT_REPORT, get_scout_report
 from auction_room.news import SEARCH_NEWS, search_news_tool
 from auction_room.auction import GET_AUCTION_STATE, get_auction_state
 from auction_room.plan import GET_AUCTION_PLAN, get_auction_plan
+from auction_room.compare import COMPARE_PLAYERS, compare_players
 
-TOOLS = [GET_PLAYER_STATS, GET_TEAM_NEEDS, GET_SCOUT_REPORT, SEARCH_NEWS, GET_AUCTION_STATE, GET_AUCTION_PLAN]                        # what the model is shown
+TOOLS = [GET_PLAYER_STATS, GET_TEAM_NEEDS, GET_SCOUT_REPORT, SEARCH_NEWS, GET_AUCTION_STATE, GET_AUCTION_PLAN, COMPARE_PLAYERS]                        # what the model is shown
 REGISTRY = {
                 "get_player_stats": get_player_stats,
                 "get_team_needs": get_team_needs,
                 "get_scout_report": get_scout_report,
                 "search_news": search_news_tool,
                 "get_auction_state": get_auction_state,
-                "get_auction_plan": get_auction_plan
+                "get_auction_plan": get_auction_plan,
+                "compare_players": compare_players
             }  # name -> the function your code runs
