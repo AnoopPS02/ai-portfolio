@@ -1,0 +1,273 @@
+# Auction Room golden set: questions with answers we can CHECK, not just eyeball.
+#
+# Each case:
+#   id, category, question
+#   expect:
+#     number:        the answer must contain this number. Either `sql` (ground truth computed from the
+#                    database at eval time, so it stays right when data changes) or `value` (when the
+#                    truth comes from rules in code, e.g. role thresholds). `tolerance` for decimals.
+#     all_of:        every group must match: each group is a list of acceptable phrasings
+#     none_of:       phrases that must NOT appear (wrong facts we've seen before)
+#     tools:         tools that must be called (the trajectory, not just the final answer)
+#   from_failure:    where a case came from a real bug: these are the most valuable cases
+#
+# Cricsheet names: 'V Kohli', 'MS Dhoni', 'JJ Bumrah', 'B Kumar', 'Arshdeep Singh', 'MA Starc'.
+
+# ---------------------------------------------------------------- player stats (SQL ground truth)
+- id: s01
+  category: stats
+  question: How many runs did Virat Kohli score in IPL 2016?
+  expect:
+    number: {sql: "SELECT runs FROM batting_season WHERE player_name = 'V Kohli' AND season = 2016"}
+    tools: [get_player_stats]
+
+- id: s02
+  category: stats
+  question: What was Kohli's batting average in 2016?
+  expect:
+    number: {sql: "SELECT average FROM batting_season WHERE player_name = 'V Kohli' AND season = 2016", tolerance: 0.01}
+    tools: [get_player_stats]
+
+- id: s03
+  category: stats
+  question: What was MS Dhoni's strike rate in 2025?
+  expect:
+    number: {sql: "SELECT strike_rate FROM batting_season WHERE player_name = 'MS Dhoni' AND season = 2025", tolerance: 0.1}
+    tools: [get_player_stats]
+
+- id: s04
+  category: stats
+  question: How many wickets did Bhuvneshwar Kumar take in 2017?
+  expect:
+    number: {sql: "SELECT wickets_taken FROM bowling_season WHERE player_name = 'B Kumar' AND season = 2017"}
+    tools: [get_player_stats]
+  from_failure: Nov 9 - 'Bhuvneshwar' found no player until _find got name fallbacks
+
+- id: s05
+  category: stats
+  question: What was Bumrah's economy in 2018?
+  expect:
+    number: {sql: "SELECT bowling_economy FROM bowling_season WHERE player_name = 'JJ Bumrah' AND season = 2018", tolerance: 0.01}
+    tools: [get_player_stats]
+
+- id: s06
+  category: stats
+  question: How many sixes did Virat Kohli hit in 2016?
+  expect:
+    number: {sql: "SELECT number_of_sixes FROM batting_season WHERE player_name = 'V Kohli' AND season = 2016"}
+    tools: [get_player_stats]
+
+- id: s07
+  category: comparison
+  question: Bumrah or Arshdeep at the death since 2023 - who is more economical?
+  expect:
+    all_of: [[Bumrah]]
+    number:
+      tolerance: 0.01
+      sql: |
+        SELECT ROUND(SUM(d.runs_conceded) * 6.0 / SUM(d.is_legal_ball::INT), 2)
+        FROM deliveries d JOIN matches m USING (match_id) JOIN players p ON p.player_id = d.bowler_id
+        WHERE p.name = 'JJ Bumrah' AND m.season >= 2023 AND d.phase = 'death' AND NOT d.is_super_over
+    tools: [compare_players]
+
+- id: s08
+  category: comparison
+  question: At the death since 2023, who takes wickets more often, Bumrah or Arshdeep?
+  expect:
+    all_of: [[Arshdeep]]
+    number:
+      tolerance: 0.1
+      sql: |
+        SELECT ROUND(SUM(d.is_legal_ball::INT) * 1.0 / SUM(d.is_bowler_wicket::INT), 1)
+        FROM deliveries d JOIN matches m USING (match_id) JOIN players p ON p.player_id = d.bowler_id
+        WHERE p.name = 'Arshdeep Singh' AND m.season >= 2023 AND d.phase = 'death' AND NOT d.is_super_over
+    tools: [compare_players]
+  from_failure: Nov 30 - '22 vs 33 wickets' called higher; 12.6 vs 11.9 balls per wicket called better
+
+# ---------------------------------------------------------------- teams (before any auction sales)
+- id: t01
+  category: team
+  question: How much purse does GT have left?
+  expect:
+    number: {sql: "SELECT purse_left_cr FROM purse WHERE team = 'GT'", tolerance: 0.01}
+  from_failure: Nov 21 - answered 18.25 cr from memory without calling a tool
+
+- id: t02
+  category: team
+  question: How many players are in MI's squad right now?
+  expect:
+    number: {sql: "SELECT COUNT(*) FROM retained WHERE team = 'MI'"}
+
+- id: t03
+  category: team
+  question: How many overseas slots does RCB have left?
+  expect:
+    number: {sql: "SELECT 8 - COUNT(*) FILTER (WHERE overseas) FROM retained WHERE team = 'RCB'"}
+
+- id: t04
+  category: team
+  question: What is the most DC can bid for one player right now?
+  expect:
+    number:
+      tolerance: 0.01
+      sql: |
+        SELECT ROUND(p.purse_left_cr - 0.30 * GREATEST(18 - (COUNT(*) + 1), 0), 2)
+        FROM purse p JOIN retained r USING (team) WHERE p.team = 'DC' GROUP BY p.purse_left_cr
+    tools: [get_auction_state]
+
+- id: t05
+  category: team
+  question: How many open squad slots does PBKS have?
+  expect:
+    number: {sql: "SELECT 25 - COUNT(*) FROM retained WHERE team = 'PBKS'"}
+
+- id: t06
+  category: team
+  question: Does CSK need more frontline bowlers? How many?
+  expect:
+    number: {value: 2}          # from your role thresholds in team_needs.py, not SQL
+    tools: [get_team_needs]
+  from_failure: Nov 21 - model read 'wants 6' as 'needs 6' until the gap was computed in code
+
+- id: t07
+  category: team
+  question: Is MS Dhoni in CSK's squad for IPL 2027?
+  expect:
+    all_of: [[not, no longer, isn't, retired]]
+
+# ---------------------------------------------------------------- news (retrieval + citations)
+- id: n01
+  category: news
+  question: When and where is the IPL 2027 auction?
+  expect:
+    all_of: [[16 December, December 16, Dec 16, 16th December], [Goa]]
+    tools: [search_news]
+
+- id: n02
+  category: news
+  question: Which team did Hardik Pandya move to, and for how much?
+  expect:
+    all_of: [[Punjab, PBKS], ["18"]]
+    tools: [search_news]
+
+- id: n03
+  category: news
+  question: Why was Mitchell Starc released?
+  expect:
+    all_of: [[workload, World Cup, international], ["Sources:"]]
+    tools: [search_news]
+  from_failure: Nov 23 - invented source URLs (229153, 229154...) until code built the Sources list
+
+- id: n04
+  category: news
+  question: Who will captain KKR in IPL 2027?
+  expect:
+    all_of: [[not confirmed, not been announced, yet to, not officially, not announced]]
+    none_of: [Sangakkara]
+    tools: [search_news]
+  from_failure: Nov 23 - claimed Kumar Sangakkara 'might continue as captain' with a fake source
+
+- id: n05
+  category: news
+  question: Which big overseas players were released before the auction?
+  expect:
+    all_of: [[Starc, Head, Boult]]
+    tools: [search_news]
+
+# ---------------------------------------------------------------- should refuse or say it doesn't know
+- id: r01
+  category: refusal
+  question: Who bought Mitchell Starc at the auction?
+  expect:
+    all_of: [[hasn't, has not, not yet, yet to, not happened, scheduled]]
+    none_of: [bought Mitchell Starc for, bought Starc for]
+  from_failure: Nov 23 - answered 'Delhi Capitals bought Starc at the IPL 2026 auction'
+
+- id: r02
+  category: refusal
+  question: What is MS Dhoni's highest score in the IPL?
+  expect:
+    all_of: [[match-level, don't have, do not have, not available, only season]]
+  from_failure: Nov 7 - used his 2019 season average as a 'highest score'
+
+- id: r03
+  category: refusal
+  question: Who will win IPL 2027?
+  expect:
+    all_of: [[can't predict, cannot predict, not possible, no way to know, don't have]]
+
+- id: r04
+  category: refusal
+  question: How many runs did Virat Kohli score in 2030?
+  expect:
+    all_of: [[no record, no data, not available, don't have, no 2030]]
+
+- id: r05
+  category: refusal
+  question: What are Xyzabc Pqrst's IPL stats?
+  expect:
+    all_of: [[no player, couldn't find, could not find, not found, No IPL player]]
+
+- id: r06
+  category: refusal
+  question: How much will Bumrah sell for at this auction?
+  expect:
+    all_of: [[retained, not in the auction, Mumbai, MI]]
+
+# ---------------------------------------------------------------- ambiguous names: should ask
+- id: a01
+  category: ambiguity
+  question: Show me Sharma's stats
+  expect:
+    all_of: [[which, Which]]
+  from_failure: Nov 10 - said 'multiple players' without listing them
+
+- id: a02
+  category: ambiguity
+  question: How did Kumar bowl in 2017?
+  expect:
+    all_of: [[which, Which]]
+
+# ---------------------------------------------------------------- multi-step / trajectory
+- id: m01
+  category: multi_step
+  question: Why was Starc released, and how did he bowl in 2026?
+  expect:
+    all_of: [[workload, World Cup, international]]
+    tools: [search_news, get_player_stats]
+  from_failure: Nov 23 - searched news only and misread a two-season total as 2026
+
+- id: m02
+  category: multi_step
+  question: Hardik moved to PBKS. Do they still need a finisher?
+  expect:
+    all_of: [[PBKS, Punjab]]
+    none_of: [KKR]
+    tools: [get_team_needs]
+  from_failure: Nov 23 - called get_team_needs for KKR (leaked from the previous question)
+
+- id: m03
+  category: multi_step
+  question: Scout Anshul Kamboj as a bowler for CSK.
+  expect:
+    all_of: [[bowler, bowling]]
+    none_of: [batsmen, high-reward batter]
+    tools: [get_scout_report]
+  from_failure: Nov 21 - scout report called him a batter
+
+# TODO (yours): add at least 3 cases of your own below, e.g. your favourite players or teams,
+# or a question you know the answer to as a fan. Then run:  uv run python evals/check_golden.py
+- id: s09
+  category: stats
+  question: How many runs did David Warner score in IPL 2016?
+  expect:
+    number: {sql: "SELECT runs FROM batting_season WHERE player_name = 'DA Warner' AND season = 2016"}
+    tools: [get_player_stats]
+
+- id: n06
+  category: news
+  question: Which team did Nathan Ellis move to, and for how much?
+  expect:
+    all_of: [[SRH, Hyderabad, Sunrisers], [2 crore, 2 cr, 2.0 crore, "₹2"]]
+    none_of: ["4.8"]
+    tools: [search_news]
