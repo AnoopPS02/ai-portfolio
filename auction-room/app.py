@@ -1,13 +1,18 @@
-"""Auction Room v1: a web UI over the agent you built in the terminal.
+"""Auction Room v1.2: a web UI over the agent you built in the terminal, plus live auction mode.
 
-Run:   uv add streamlit
-       uv run streamlit run app.py
-Then open http://localhost:8501 (Streamlit opens it for you).
+Run:   uv run streamlit run app.py
 
-How Streamlit works, in one paragraph: the WHOLE script re-runs from top to bottom every time
-you click or type anything. So anything that must survive between clicks (the chat history)
-lives in st.session_state, and anything expensive to create (the database connection) is made
-once with @st.cache_resource.
+How Streamlit works: the WHOLE script re-runs from top to bottom on every click or message.
+  - anything that must survive between runs lives in st.session_state
+  - anything expensive to create (the database connection) is made once with @st.cache_resource
+  - a click while a long answer is being worked out starts a new run and STOPS the old one.
+    So a question is stored as "pending" until its answer is saved, and the controls are
+    disabled while it's being answered. If a run is still interrupted, the next run simply
+    picks the pending question up again: nothing gets lost.
+
+Live auction mode (🔨 tab): you enter each result as it happens; code validates it and logs it
+as an event (auction.py). Purses, squads, role gaps and next targets all update from that log.
+People write, models read: the agent can see the live state but can never record a sale.
 """
 import contextlib
 import io
@@ -19,8 +24,10 @@ import streamlit as st
 
 from agent_cli import SYSTEM_PROMPT, add_sources, run_turn
 from auction_room import news
-from auction_room.auction import OVERSEAS_MAX, SQUAD_MAX, TEAMS, team_state
+from auction_room.auction import (MIN_BID_CR, OVERSEAS_MAX, SQUAD_MAX, TEAMS, all_states, pool_loaded,
+                                  recent_events, record_sale, record_unsold, setup, team_state, undo_last)
 from auction_room.plan import team_facts
+from auction_room.targets import target_table
 from auction_room.team_needs import RECENT_FROM, SQUAD_SQL, roles_of
 from auction_room.tools import _find
 
@@ -32,10 +39,20 @@ st.set_page_config(page_title="Auction Room", page_icon="🏏", layout="wide")
 
 @st.cache_resource
 def connection():
-    return duckdb.connect(str(DB), read_only=True)
+    # Read-write now: live mode logs sales. While the app runs it holds the database file,
+    # so close it before running agent_cli.py or the evals.
+    con = duckdb.connect(str(DB))
+    setup(con)                       # live tables + views exist (safe to repeat)
+    return con
 
 
 con = connection().cursor()          # a cursor per run: Streamlit serves each browser tab on its own thread
+
+ss = st.session_state
+if "messages" not in ss:                                   # first run in this browser tab
+    ss.messages = [{"role": "system", "content": SYSTEM_PROMPT}]
+    ss.shown = []                                          # what the page displays
+    ss.pending = None                                      # a question still being answered
 
 
 def role_of(m) -> str:
@@ -50,11 +67,28 @@ def keep_conversation(messages):
                 and not (m.get("tool_calls") if isinstance(m, dict) else m.tool_calls))]
 
 
+def md(text: str) -> str:
+    return text.replace("\n", "  \n")                      # markdown: keep line breaks (Sources list)
+
+
+# ---------------------------------------------------------------- read the chat box FIRST
+# st.chat_input in the main page (not inside tabs/columns) is pinned to the bottom, like a chat app.
+# Reading it before anything else lets this same run lock the controls while it answers.
+question = None
+if ss.get("view", "💬 Ask") == "💬 Ask":
+    question = st.chat_input(f"Ask about {ss.get('team', 'CSK')}, a player, or the auction…",
+                             disabled=ss.pending is not None)
+if question and ss.pending is None:
+    ss.pending = question
+    ss.shown.append({"role": "user", "text": question})
+busy = ss.pending is not None
+
 # ---------------------------------------------------------------- sidebar: team card
 with st.sidebar:
     st.title("🏏 Auction Room")
     st.caption("IPL 2027 mini auction · Goa · 16 Dec 2026")
-    team = st.selectbox("Team", TEAMS, index=TEAMS.index("CSK"))
+    team = st.selectbox("Team", TEAMS, index=TEAMS.index("CSK"), key="team", disabled=busy,
+                        help="Locked while a question is being answered")
 
     try:
         s = team_state(con, team)                                     # live: includes auction sales
@@ -66,8 +100,8 @@ with st.sidebar:
         max_bid = None
 
     c1, c2 = st.columns(2)
-    c1.metric("Purse left", f"₹{purse:.2f} cr")
-    c2.metric("Max bid now", f"₹{max_bid:.2f} cr" if max_bid is not None else "–")
+    c1.metric("Purse left (₹ cr)", f"{purse:.2f}")
+    c2.metric("Max bid now (₹ cr)", f"{max_bid:.2f}" if max_bid is not None else "–")
     c1.metric("Squad", f"{squad}/{SQUAD_MAX}")
     c2.metric("Overseas", f"{overseas}/{OVERSEAS_MAX}")
 
@@ -82,33 +116,62 @@ with st.sidebar:
     with st.expander(f"Current squad ({squad})"):
         sq = con.execute(SQUAD_SQL, [RECENT_FROM, team]).df()
         sq["roles"] = [", ".join(roles_of(p)) or "–" for p in sq.itertuples()]
-        st.dataframe(sq[["player", "overseas", "roles"]], hide_index=True, width="stretch")
+        st.dataframe(sq[["player", "overseas", "acquired", "roles"]], hide_index=True, width="stretch")
 
-# ---------------------------------------------------------------- main area: tabs
-chat_tab, player_tab = st.tabs(["💬 Ask", "🧢 Player card"])
+# ---------------------------------------------------------------- main area
+view = st.radio("View", ["💬 Ask", "🔨 Live auction", "🧢 Player card"], key="view", horizontal=True,
+                label_visibility="collapsed", disabled=busy)
 
-with chat_tab:
-    if "messages" not in st.session_state:                            # first run of this browser tab
-        st.session_state.messages = [{"role": "system", "content": SYSTEM_PROMPT}]
-        st.session_state.shown = []                                    # what the page displays
 
-    for item in st.session_state.shown:                                # redraw the conversation
+# ---- live auction: button callbacks ----
+# Callbacks run BEFORE the next rerun, which is the one moment Streamlit lets code reset widgets
+# (here: clear the player and team boxes after a result is recorded).
+def flash(msg: str):
+    ss.flash = ("success" if msg.startswith(("SOLD", "UNSOLD", "UNDONE")) else "error", msg)
+
+
+def on_sold(player, buyer, price):
+    msg = record_sale(connection().cursor(), buyer, player, price)
+    flash(msg)
+    if msg.startswith("SOLD"):
+        ss.live_player, ss.live_team = None, None
+
+
+def on_unsold(player):
+    msg = record_unsold(connection().cursor(), player)
+    flash(msg)
+    if msg.startswith("UNSOLD"):
+        ss.live_player = None
+
+
+def on_undo():
+    flash(undo_last(connection().cursor()))
+
+
+def on_explain(team):
+    from auction_room.targets import suggest_targets
+    shortlist = suggest_targets(connection().cursor(), team)
+    q = (f"Here is {team}'s shortlist from the live auction data:\n{shortlist}\n\n"
+         f"In a few sentences, explain who {team} should target next and why. "
+         f"Use only these players and numbers; the prices are base prices.")
+    ss.pending = q
+    ss.shown.append({"role": "user", "text": f"Who should {team} target next, and why?"})
+    ss.view = "💬 Ask"
+
+if view == "💬 Ask":
+    for item in ss.shown:                                              # redraw the conversation
         with st.chat_message(item["role"]):
-            st.markdown(item["text"].replace("\n", "  \n"))
+            st.markdown(md(item["text"]))
             for img in item.get("charts", []):
                 st.image(img)
             if item.get("log"):
                 with st.expander("How I got this"):
                     st.code(item["log"], language=None)
 
-    question = st.chat_input(f"Ask about {team}, a player, or the auction…")
-    if question:
-        st.session_state.shown.append({"role": "user", "text": question})
-        with st.chat_message("user"):
-            st.markdown(question)
-
-        messages = st.session_state.messages
-        messages.append({"role": "user", "content": question})
+    if ss.pending:                                                     # answer the pending question
+        messages = ss.messages
+        if not (role_of(messages[-1]) == "user" and messages[-1].get("content") == ss.pending):
+            messages.append({"role": "user", "content": ss.pending})  # (not again if we're resuming)
         start = len(messages)
         news.LAST_RESULTS.clear()
 
@@ -117,30 +180,83 @@ with chat_tab:
             with contextlib.redirect_stdout(log):                     # capture the [step]/[tool] lines
                 answer = add_sources(run_turn(con, messages))
 
-            # charts made by tools during THIS question (compare_players prints "CHART saved: <path>")
-            charts = []
-            for m in messages[start:]:
-                if role_of(m) == "tool":
-                    content = m["content"] if isinstance(m, dict) else m.content
-                    for p in re.findall(r"CHART saved: (\S+\.png)", content or ""):
-                        charts.append(str(ROOT / Path(p.replace("\\", "/"))))
+        charts = []                                                    # charts made during THIS question
+        for m in messages[start:]:
+            if role_of(m) == "tool":
+                content = m["content"] if isinstance(m, dict) else m.content
+                for p in re.findall(r"CHART saved: (\S+\.png)", content or ""):
+                    charts.append(str(ROOT / Path(p.replace("\\", "/"))))
 
-            if role_of(messages[-1]) == "assistant":
-                messages[-1] = {"role": "assistant", "content": answer}
-            else:
-                messages.append({"role": "assistant", "content": answer})
-            st.session_state.messages = keep_conversation(messages)
+        if role_of(messages[-1]) == "assistant":
+            messages[-1] = {"role": "assistant", "content": answer}
+        else:
+            messages.append({"role": "assistant", "content": answer})
+        ss.messages = keep_conversation(messages)
+        ss.shown.append({"role": "assistant", "text": answer, "charts": charts, "log": log.getvalue()})
+        ss.pending = None
+        st.rerun()                                                     # redraw with the controls unlocked
 
-            st.markdown(answer.replace("\n", "  \n"))
-            for img in charts:
-                st.image(img)
-            with st.expander("How I got this"):
-                st.code(log.getvalue(), language=None)
+elif view == "🔨 Live auction":
+    if ss.get("flash"):
+        kind, msg = ss.flash
+        getattr(st, kind)(msg)
+        ss.flash = None
 
-        st.session_state.shown.append({"role": "assistant", "text": answer,
-                                       "charts": charts, "log": log.getvalue()})
+    if not pool_loaded(con):
+        st.warning("No auction pool loaded yet. Save the official list as data/raw/auction/pool_2027.csv, "
+                   "then run:  uv run python load_pool.py")
+    avail = con.execute("SELECT player, set_no, base_price_cr::DOUBLE AS base, overseas, went_unsold "
+                        "FROM auction_available ORDER BY set_no, player").df()
 
-with player_tab:
+    left, right = st.columns([2, 3], gap="large")
+    with left:
+        st.subheader("Record a result")
+        options = {f"{r.player} · set {r.set_no} · base ₹{r.base:.2f} cr"
+                   f"{' · overseas' if r.overseas else ''}{' · unsold earlier' if r.went_unsold else ''}": r
+                   for r in avail.itertuples()}
+        pick = st.selectbox(f"Player ({len(avail)} available)", list(options), index=None,
+                            placeholder="Type a name…", key="live_player")
+        p = options.get(pick)
+        buyer = st.selectbox("Bought by", TEAMS, index=None, placeholder="Team", key="live_team")
+        base = float(p.base) if p else MIN_BID_CR
+        price = st.number_input("Price (₹ cr)", min_value=base, value=base, step=0.05, format="%.2f")
+        b1, b2, b3 = st.columns(3)
+        b1.button("✅ Sold", type="primary", width="stretch", disabled=not (p and buyer),
+                  on_click=on_sold, args=(p.player if p else "", buyer, price))
+        b2.button("❌ Unsold", width="stretch", disabled=not p,
+                  on_click=on_unsold, args=(p.player if p else "",))
+        b3.button("↩️ Undo last", width="stretch", on_click=on_undo)
+
+        st.markdown("**Last results**")
+        ev = recent_events(con, 8)
+        if ev.empty:
+            st.caption("Nothing recorded yet.")
+        else:
+            st.dataframe(ev, hide_index=True, width="stretch")
+
+    with right:
+        st.subheader("All teams, live")
+        board = [{"team": s_["team"], "purse left (cr)": s_["purse_left"], "max bid (cr)": s_["max_bid"],
+                  "squad": f"{s_['squad']}/{SQUAD_MAX}", "slots left": s_["slots_left"],
+                  "overseas left": s_["overseas_left"]} for s_ in all_states(con)]
+        st.dataframe(board, hide_index=True, width="stretch")
+
+        st.subheader(f"Next targets for {team}")
+        state, gaps, table, no_data = target_table(con, team)
+        open_gaps = {r: n for r, n in gaps.items() if n > 0}
+        st.caption("Role gaps: " + (", ".join(f"{r} ×{n}" for r, n in open_gaps.items()) or "none")
+                   + " · ranked by recent IPL numbers (2025 onward) · base prices, not predictions")
+        if table.empty:
+            st.info("Nobody to suggest: no open role gaps, no pool loaded, or nobody fits the budget.")
+        else:
+            show = table.assign(stat=table["value"].astype(str) + " " + table["measure"])
+            show = show[["role", "rank", "player", "overseas", "set", "base_cr", "stat", "sample", "unsold_earlier"]]
+            show = show.rename(columns={"base_cr": "base (cr)", "unsold_earlier": "unsold earlier"})
+            st.dataframe(show, hide_index=True, width="stretch")
+        st.caption(f"Not ranked: {no_data} available players with no recent IPL data (mostly uncapped).")
+        st.button(f"💬 Ask Auction Room to explain {team}'s next targets", on_click=on_explain, args=(team,))
+
+else:
     name = st.text_input("Player name", placeholder="e.g. Virat Kohli, Bumrah")
     if name:
         matches = _find(con, name)
@@ -153,8 +269,8 @@ with player_tab:
             else:
                 player_id, pick = matches[0]
             st.subheader(pick)
-            for view, label in (("batting_season", "Batting"), ("bowling_season", "Bowling")):
-                df = con.execute(f"SELECT * EXCLUDE (player_id, player_name) FROM {view} "
+            for view_name, label in (("batting_season", "Batting"), ("bowling_season", "Bowling")):
+                df = con.execute(f"SELECT * EXCLUDE (player_id, player_name) FROM {view_name} "
                                  f"WHERE player_id = ? ORDER BY season DESC", [player_id]).df()
                 st.markdown(f"**{label} by season**")
                 if df.empty:

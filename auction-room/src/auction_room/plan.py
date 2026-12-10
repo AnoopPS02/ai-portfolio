@@ -16,6 +16,7 @@ from typing import Literal
 import duckdb
 from pydantic import BaseModel, Field, ValidationError
 
+from auction_room.auction import team_state
 from auction_room.llm import chat
 from auction_room.team_needs import (OVERSEAS_MAX, RECENT_FROM, SQUAD_MAX, SQUAD_SQL,
                                      TARGETS, TEAMS, roles_of)
@@ -43,8 +44,8 @@ class AuctionPlan(BaseModel):
 
 def team_facts(con, team: str) -> dict:
     """The numbers the critic checks against. Same data and rules as get_team_needs."""
-    squad = con.execute(SQUAD_SQL, [RECENT_FROM, team]).df()
-    purse = con.execute("SELECT purse_left_cr FROM purse WHERE team = ?", [team]).fetchone()[0]
+    squad = con.execute(SQUAD_SQL, [RECENT_FROM, team]).df()   # live squad: retained + bought
+    purse = team_state(con, team)["purse_left"]                  # live purse: minus auction spend
     counts = {role: 0 for role in TARGETS}
     for p in squad.itertuples():
         for r in roles_of(p):

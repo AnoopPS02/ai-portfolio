@@ -16,8 +16,10 @@ dependencies = [
     "pydantic>=2.14.2",
     "python-dotenv>=1.2.4",
     "pyyaml>=6.0.4",
+    "scikit-learn>=1.9.1",
     "streamlit>=1.67.0",
     "trafilatura>=2.3.1",
+    "xgboost>=3.4.1",
 ]
 
 [project.scripts]

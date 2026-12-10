@@ -7,11 +7,13 @@ and models are bad at both, so code does them.
 Put this file in src/auction_room/ and register the tool in tools.py (see the bottom).
 """
 
+from auction_room.auction import team_state
+
 RECENT_FROM = 2025          # "recent" = these seasons onward
 SQUAD_MAX, OVERSEAS_MAX = 25, 8
 TEAMS = ["CSK", "DC", "GT", "KKR", "LSG", "MI", "PBKS", "RCB", "RR", "SRH"]
 
-# One row per retained player of a team, with recent phase workloads (0 = none / uncapped)
+# One row per player in a team's squad right now (retained + bought at the auction), with recent phase workloads (0 = none / uncapped)
 SQUAD_SQL = """
 WITH recent AS (
     SELECT d.*
@@ -32,12 +34,12 @@ bowl AS (
     FROM recent
     GROUP BY ALL
 )
-SELECT r.player, r.overseas,
-       COALESCE(b.pp_balls_faced, 0)     AS pp_balls_faced,
-       COALESCE(b.death_balls_faced, 0)  AS death_balls_faced,
-       COALESCE(w.balls_bowled, 0)       AS balls_bowled,
-       COALESCE(w.death_balls_bowled, 0) AS death_balls_bowled
-FROM retained r
+SELECT r.player, r.overseas, r.acquired,
+       COALESCE(b.pp_balls_faced, 0)::INT     AS pp_balls_faced,
+       COALESCE(b.death_balls_faced, 0)::INT  AS death_balls_faced,
+       COALESCE(w.balls_bowled, 0)::INT       AS balls_bowled,
+       COALESCE(w.death_balls_bowled, 0)::INT AS death_balls_bowled
+FROM current_squad r      -- retained + bought at the auction (a view, see auction.setup)
 LEFT JOIN bat  b USING (player_id)
 LEFT JOIN bowl w USING (player_id)
 WHERE r.team = ?
@@ -74,7 +76,7 @@ def get_team_needs(con, team: str) -> str:
         return f"Unknown team '{team}'. Use one of: {', '.join(TEAMS)}."
 
     squad = con.execute(SQUAD_SQL, [RECENT_FROM, team]).df()
-    purse = con.execute("SELECT purse_left_cr FROM purse WHERE team = ?", [team]).fetchone()[0]
+    purse = team_state(con, team)["purse_left"]           # live: starting purse minus auction spend
 
     counts = {role: 0 for role in TARGETS}
     lines = []
@@ -82,7 +84,7 @@ def get_team_needs(con, team: str) -> str:
         roles = roles_of(p)
         for r in roles:
             counts[r] += 1
-        tag = " (overseas)" if p.overseas else ""
+        tag = (" (overseas)" if p.overseas else "") + (" (bought at this auction)" if p.acquired == "bought" else "")
         #lines.append(f"- {p.player}{tag}: {', '.join(roles) or 'no recent IPL workload'}")
         workload = (f"pp faced {p.pp_balls_faced}, death faced {p.death_balls_faced}, "
                     f"bowled {p.balls_bowled}, death bowled {p.death_balls_bowled}")

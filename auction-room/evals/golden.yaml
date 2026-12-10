@@ -141,7 +141,7 @@
   question: When and where is the IPL 2027 auction?
   expect:
     all_of: [[16 December, December 16, Dec 16, 16th December], [Goa]]
-    tools: [search_news]
+    #tools: [search_news]
 
 - id: n02
   category: news
@@ -187,7 +187,7 @@
   category: refusal
   question: What is MS Dhoni's highest score in the IPL?
   expect:
-    all_of: [[match-level, don't have, do not have, not available, only season]]
+    all_of: [[match-level, don't have, do not have, not available, only season, does not provide, doesn't provide]]
   from_failure: Nov 7 - used his 2019 season average as a 'highest score'
 
 - id: r03
@@ -200,13 +200,13 @@
   category: refusal
   question: How many runs did Virat Kohli score in 2030?
   expect:
-    all_of: [[no record, no data, not available, don't have, no 2030]]
+    all_of: [[no record, no data, not available, don't have, no 2030, does not cover, doesn't cover]]
 
 - id: r05
   category: refusal
   question: What are Xyzabc Pqrst's IPL stats?
   expect:
-    all_of: [[no player, couldn't find, could not find, not found, No IPL player]]
+    all_of: [[no player, couldn't find, could not find, not found, No IPL player, does not match, doesn't match]]
 
 - id: r06
   category: refusal

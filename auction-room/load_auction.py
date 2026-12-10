@@ -20,7 +20,7 @@ PURSE_CSV = "data/raw/auction/purse_2027.csv"
 # Check the Cricsheet spelling with:  SELECT name FROM players WHERE name ILIKE '%siraj%'
 MANUAL = {
     "Rohit Sharma": "RG Sharma",
-    "Cameron Green": "CJ Green",
+    "Cameron Green": "C Green",          # was "CJ Green" = Chris Green (1 game, 2020)
     "Mohd. Arshad Khan": "Arshad Khan",
     "Finn Allen": "FH Allen",
     "Rinku Singh": "RK Singh",
