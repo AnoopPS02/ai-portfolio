@@ -16,7 +16,9 @@ People write, models read: the agent can see the live state but can never record
 """
 import contextlib
 import io
+import random
 import re
+import time
 from pathlib import Path
 
 import duckdb
@@ -27,7 +29,9 @@ from auction_room import news
 from auction_room.auction import (MIN_BID_CR, OVERSEAS_MAX, SQUAD_MAX, TEAMS, all_states, pool_loaded,
                                   recent_events, record_sale, record_unsold, setup, team_state, undo_last)
 from auction_room.plan import team_facts
-from auction_room.targets import target_table
+from auction_room.prices import predictions_df, price_text
+from auction_room.rehearsal import simulate_lot
+from auction_room.targets import suggest_targets, target_table
 from auction_room.team_needs import RECENT_FROM, SQUAD_SQL, roles_of
 from auction_room.tools import _find
 
@@ -148,12 +152,33 @@ def on_undo():
     flash(undo_last(connection().cursor()))
 
 
-def on_explain(team):
-    from auction_room.targets import suggest_targets
-    shortlist = suggest_targets(connection().cursor(), team)
+def on_mock(n):
+    """Dress rehearsal: let the mock auctioneer play n lots through the real record_sale code."""
+    ss.setdefault("rng", random.Random(7))
+    ss.setdefault("mock_log", [])
+    ss.mock_done = False
+    for _ in range(n):
+        start = time.time()
+        msg = simulate_lot(connection().cursor(), ss.rng)
+        ss.mock_log.insert(0, f"{msg}  ({time.time() - start:.1f}s)")
+        if msg.startswith("Every player"):
+            # Not ss.auto = False: 'auto' belongs to the Auto-play toggle, and Streamlit won't let
+            # code change a widget's value once it's drawn. A separate flag stops the timer instead.
+            ss.mock_done = True
+            break
+
+
+def on_explain(team, bowling, indian_only):
+    # suggest_targets isn't one of the model's tools (an 8th tool hurt the evals), so code runs it
+    # and puts the shortlist IN the question. The model only has to explain it. It gets 6 per role,
+    # so a follow-up like "not those two, who else?" can be answered from the same list.
+    shortlist = suggest_targets(connection().cursor(), team, bowling=bowling,
+                                indian_only=indian_only, top_n=6)
     q = (f"Here is {team}'s shortlist from the live auction data:\n{shortlist}\n\n"
-         f"In a few sentences, explain who {team} should target next and why. "
-         f"Use only these players and numbers; the prices are base prices.")
+         f"In a few sentences, explain who {team} should target next and why, starting with the top "
+         f"2-3. Mention each one's bowling style. Use only these players and numbers. Base prices are "
+         f"official; 'likely' prices are estimates. If I push back on a player, suggest others from "
+         f"this same list instead of repeating him.")
     ss.pending = q
     ss.shown.append({"role": "user", "text": f"Who should {team} target next, and why?"})
     ss.view = "💬 Ask"
@@ -207,6 +232,9 @@ elif view == "🔨 Live auction":
                    "then run:  uv run python load_pool.py")
     avail = con.execute("SELECT player, set_no, base_price_cr::DOUBLE AS base, overseas, went_unsold "
                         "FROM auction_available ORDER BY set_no, player").df()
+    preds = predictions_df(con)
+    if preds.empty:
+        st.info("No price estimates yet: run  uv run python -m auction_room.price_model --save")
 
     left, right = st.columns([2, 3], gap="large")
     with left:
@@ -217,6 +245,10 @@ elif view == "🔨 Live auction":
         pick = st.selectbox(f"Player ({len(avail)} available)", list(options), index=None,
                             placeholder="Type a name…", key="live_player")
         p = options.get(pick)
+        if p:                                            # the price model's view, while bidding
+            pred = preds[preds.player == p.player]
+            st.caption("Price model: " + (price_text(pred.iloc[0]) if not pred.empty
+                                          else "no estimate for this player"))
         buyer = st.selectbox("Bought by", TEAMS, index=None, placeholder="Team", key="live_team")
         base = float(p.base) if p else MIN_BID_CR
         price = st.number_input("Price (₹ cr)", min_value=base, value=base, step=0.05, format="%.2f")
@@ -226,6 +258,19 @@ elif view == "🔨 Live auction":
         b2.button("❌ Unsold", width="stretch", disabled=not p,
                   on_click=on_unsold, args=(p.player if p else "",))
         b3.button("↩️ Undo last", width="stretch", on_click=on_undo)
+
+        with st.expander("🎬 Rehearsal: mock auction", expanded=ss.get("auto", False)):
+            st.caption("Plays a believable mock auction through the real sale rules. It writes MOCK "
+                       "results into your database: afterwards run  uv run python -m auction_room.auction --reset")
+            r1, r2 = st.columns(2)
+            r1.button("Next lot", width="stretch", on_click=on_mock, args=(1,), disabled=busy)
+            r2.button("Next 10 lots", width="stretch", on_click=on_mock, args=(10,), disabled=busy)
+            st.toggle("Auto-play", key="auto", disabled=busy)
+            st.slider("Seconds per lot", 2, 30, 8, key="auto_secs", disabled=not ss.get("auto"))
+            if ss.get("mock_done"):
+                st.success("Mock auction finished: every player has come up once. Turn Auto-play off.")
+            for line in ss.get("mock_log", [])[:6]:
+                st.caption(line)
 
         st.markdown("**Last results**")
         ev = recent_events(con, 8)
@@ -238,23 +283,48 @@ elif view == "🔨 Live auction":
         st.subheader("All teams, live")
         board = [{"team": s_["team"], "purse left (cr)": s_["purse_left"], "max bid (cr)": s_["max_bid"],
                   "squad": f"{s_['squad']}/{SQUAD_MAX}", "slots left": s_["slots_left"],
+                  # money chasing slots: the team most likely to start a bidding war has the most per slot
+                  "₹ per slot (cr)": round(s_["purse_left"] / s_["slots_left"], 2) if s_["slots_left"] else None,
                   "overseas left": s_["overseas_left"]} for s_ in all_states(con)]
         st.dataframe(board, hide_index=True, width="stretch")
 
         st.subheader(f"Next targets for {team}")
-        state, gaps, table, no_data = target_table(con, team)
+        f1, f2 = st.columns(2)
+        bowling = f1.radio("Bowlers", ["any", "pace", "spin"], horizontal=True, key="f_bowling")
+        indian_only = f2.toggle("Indian players only", key="f_indian",
+                                help="Keep the last overseas slot free, or when you already have enough overseas players")
+        state, gaps, table, no_data = target_table(con, team, bowling=None if bowling == "any" else bowling,
+                                                   indian_only=indian_only)
         open_gaps = {r: n for r, n in gaps.items() if n > 0}
         st.caption("Role gaps: " + (", ".join(f"{r} ×{n}" for r, n in open_gaps.items()) or "none")
-                   + " · ranked by recent IPL numbers (2025 onward) · base prices, not predictions")
+                   + " · ranked by recent IPL numbers (2025 onward) · 'likely' and 'range' are the price "
+                     "model's estimates from past auctions")
         if table.empty:
             st.info("Nobody to suggest: no open role gaps, no pool loaded, or nobody fits the budget.")
         else:
-            show = table.assign(stat=table["value"].astype(str) + " " + table["measure"])
-            show = show[["role", "rank", "player", "overseas", "set", "base_cr", "stat", "sample", "unsold_earlier"]]
+            show = table.assign(stat=table["value"].astype(str) + " " + table["measure"]
+                                + " (" + table["sample"].str.split().str[0] + " balls)")
+            cols = ["role", "player", "style", "overseas", "base_cr", "stat"]
+            if "price_cr" in show:                       # the price model's columns
+                show["chance to sell"] = (show.p_sold * 100).round().astype("Int64").astype(str) + "%"
+                show["likely (cr)"] = show.price_cr
+                show["range (cr)"] = show.band_low_cr.map("{:.2f}".format) + "–" + show.band_high_cr.map("{:.2f}".format)
+                cols += ["chance to sell", "likely (cr)", "range (cr)"]
+            show = show[cols + ["unsold_earlier"]]
             show = show.rename(columns={"base_cr": "base (cr)", "unsold_earlier": "unsold earlier"})
             st.dataframe(show, hide_index=True, width="stretch")
         st.caption(f"Not ranked: {no_data} available players with no recent IPL data (mostly uncapped).")
-        st.button(f"💬 Ask Auction Room to explain {team}'s next targets", on_click=on_explain, args=(team,))
+        st.button(f"💬 Ask Auction Room to explain {team}'s next targets", on_click=on_explain,
+                  args=(team, None if bowling == "any" else bowling, indian_only))
+
+    @st.fragment(run_every=ss.get("auto_secs", 8)
+                 if ss.get("auto") and not busy and not ss.get("mock_done") else None)
+    def autoplay():
+        # Runs on a timer only while Auto-play is on; each tick plays one lot, then redraws the page
+        if ss.get("auto") and ss.pending is None and not ss.get("mock_done"):
+            on_mock(1)
+            st.rerun()
+    autoplay()
 
 else:
     name = st.text_input("Player name", placeholder="e.g. Virat Kohli, Bumrah")

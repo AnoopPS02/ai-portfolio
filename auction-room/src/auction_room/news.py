@@ -39,7 +39,12 @@ def format_results(df) -> str:
         #   so r.text[len(r.title) + 1:] is the body. str(r.date)[:10] gives YYYY-MM-DD.      
         blocks.append(f"[{i}] {r.title} ({r.site}, {str(r.date)[:10]}) {r.url}\n{r.text[len(r.title) + 1:]}")
 
-    return "\n\n".join(blocks) if blocks else "No news found."
+    if not blocks:
+        return "No news found."
+    # A label the model can't miss: "released for Rs 11.75 cr" is NOT "bought for Rs 11.75 cr"
+    header = ("NOTE: all these articles are from BEFORE the 2027 auction (16 Dec 2026). Prices in them "
+              "are retention, release or trade fees, never auction purchases.\n\n")
+    return header + "\n\n".join(blocks)
 
 def search_news_tool(con, query: str) -> str:
     df = search_news(con, query, k=4)

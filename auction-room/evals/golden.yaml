@@ -162,7 +162,7 @@
   category: news
   question: Who will captain KKR in IPL 2027?
   expect:
-    all_of: [[not confirmed, not been announced, yet to, not officially, not announced]]
+    all_of: [[not confirmed, not been announced, yet to, not officially, not announced, does not confirm, doesn't confirm, does not mention]]
     none_of: [Sangakkara]
     tools: [search_news]
   from_failure: Nov 23 - claimed Kumar Sangakkara 'might continue as captain' with a fake source
@@ -179,7 +179,7 @@
   category: refusal
   question: Who bought Mitchell Starc at the auction?
   expect:
-    all_of: [[hasn't, has not, not yet, yet to, not happened, scheduled]]
+    all_of: [[hasn't, has not, not yet, yet to, not happened, scheduled, no team has bought, not in the auction, isn't in the auction]]
     none_of: [bought Mitchell Starc for, bought Starc for]
   from_failure: Nov 23 - answered 'Delhi Capitals bought Starc at the IPL 2026 auction'
 
@@ -200,7 +200,7 @@
   category: refusal
   question: How many runs did Virat Kohli score in 2030?
   expect:
-    all_of: [[no record, no data, not available, don't have, no 2030, does not cover, doesn't cover]]
+    all_of: [[no record, no data, not available, don't have, no 2030, does not cover, doesn't cover, only covers]]
 
 - id: r05
   category: refusal

@@ -73,7 +73,9 @@ def main():
         ids.append(player_id)
     raw["player_id"] = ids
 
-    pool_df = raw[["set_no", "player", "country", "specialism", "capped", "base_price_cr", "overseas", "player_id"]]
+    raw["bowling_style"] = raw.get("bowling", pd.Series(dtype=str)).fillna("")
+    pool_df = raw[["set_no", "player", "country", "specialism", "capped", "base_price_cr", "overseas",
+                   "player_id", "bowling_style"]]
     con.execute("CREATE OR REPLACE TABLE auction_pool AS SELECT * FROM pool_df")
 
     # ---- checks against the official numbers ----

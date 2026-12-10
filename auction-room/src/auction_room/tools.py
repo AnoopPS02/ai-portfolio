@@ -7,6 +7,9 @@ The model never runs anything. It only replies "please call get_player_stats wit
 {name: ..., season: ...}". Your code runs the function and sends the result back.
 """
 
+from auction_room.prices import auction_status
+
+
 def _search(con, pattern: str):
     return con.execute(
         "SELECT player_id, name FROM players WHERE name ILIKE ? ORDER BY name",
@@ -27,6 +30,24 @@ def _find(con, name: str):
         return matches
 
     return _search(con, f"%{surname}%")                 # 3. surname only; may return several
+
+
+def _games(con, player_id: str) -> int:
+    return con.execute("""SELECT COUNT(DISTINCT match_id) FROM deliveries
+                          WHERE ? IN (batter_id, bowler_id, non_striker_id)""", [player_id]).fetchone()[0]
+
+
+def _obvious_one(con, name: str, matches):
+    """'Kohli' matches V Kohli (276 games) and T Kohli (4). When one player has played far more
+    (10x the next, and at least 50 games), he's obviously the one meant: pick him and say so.
+    'Sharma' (Rohit 276, Sandeep 142...) stays ambiguous, and the model asks the user."""
+    games = sorted(((_games(con, pid), pid, pname) for pid, pname in matches), reverse=True)
+    (top_g, top_id, top_name), (second_g, _, _) = games[0], games[1]
+    if top_g >= 50 and top_g >= 10 * max(second_g, 1):
+        others = ", ".join(f"{n} ({g} games)" for g, _, n in games[1:4])
+        return [(top_id, top_name)], (f" | NOTE: '{name}' also matches {others}; "
+                                      f"showing {top_name} ({top_g} IPL games), the obvious one.")
+    return matches, ""
 
 
 def _season_rows(con, view: str, player_id: str, season):
@@ -53,6 +74,10 @@ def get_player_stats(con, name: str, season=None) -> str:
     #   There is no input() here: a tool can't talk to the user. It talks to the model,
     #   and the model decides what to say. Return text, don't print it.
 
+    note = ""
+    if len(matches) > 1:
+        matches, note = _obvious_one(con, name, matches)
+
     if len(matches) == 0:
         return f"No IPL player found matching '{name}'."
     elif len(matches) > 1:
@@ -60,11 +85,21 @@ def get_player_stats(con, name: str, season=None) -> str:
         return f"Several players match '{name}': {names}(and {len(matches) - 10} more). Ask the user which one they mean, or for a fuller name."
 
     player_id, player_name = matches[0]
+    first, last = con.execute("SELECT MIN(season), MAX(season) FROM matches").fetchone()
+    if season is not None and not first <= season <= last:
+        # Still give the auction status: "Who bought Starc?" often arrives as season=2027
+        return (f"PLAYER: {player_name}. No data for {season}: the IPL data covers {first} to {last} only, "
+                f"so there is no record for that season.\n"
+                + auction_status(con, player_id))
     batting = _season_rows(con, "batting_season", player_id, season)
     bowling = _season_rows(con, "bowling_season", player_id, season)
 
     header = f"PLAYER: {player_name} | " + (f"SEASON: {season}" if season else "ALL SEASONS")
-    parts = [header]
+    parts = [header + note,
+             # Labels stop the model reading a season total as something else ('284' as a highest score)
+             "NOTE: one row per SEASON (season totals). There is no match-by-match data, so no highest "
+             "score, best figures or single-match numbers.",
+             auction_status(con, player_id)]
     parts.append("BATTING\n" + batting.to_string(index=False) if not batting.empty
                  else "BATTING: no batting recorded for this filter.")
     parts.append("BOWLING\n" + bowling.to_string(index=False) if not bowling.empty
@@ -118,7 +153,9 @@ from auction_room.plan import GET_AUCTION_PLAN, get_auction_plan
 from auction_room.compare import COMPARE_PLAYERS, compare_players
 from auction_room.targets import SUGGEST_TARGETS, suggest_targets
 
-TOOLS = [GET_PLAYER_STATS, GET_TEAM_NEEDS, GET_SCOUT_REPORT, SEARCH_NEWS, GET_AUCTION_STATE, GET_AUCTION_PLAN, COMPARE_PLAYERS]                        # what the model is shown
+TOOLS = [GET_PLAYER_STATS, GET_TEAM_NEEDS, GET_SCOUT_REPORT, SEARCH_NEWS, GET_AUCTION_STATE, GET_AUCTION_PLAN, COMPARE_PLAYERS]
+# suggest_targets stays in REGISTRY but is NOT offered to the model: an 8th tool cost 2 eval cases
+# (Dec 8). The Live tab calls it directly, and the "explain" button passes its output in the question.                        # what the model is shown
 REGISTRY = {
                 "get_player_stats": get_player_stats,
                 "get_team_needs": get_team_needs,

@@ -117,12 +117,24 @@ def compare_players(con, names: list[str], skill: str = "bowling", phase: str = 
             takers = {p: v["per_wkt"] for p, v in summary.items() if v["per_wkt"]}
             strike = min(takers, key=takers.get) if takers else "nobody"
             most = max(summary, key=lambda p: summary[p]["wickets"])
-            lines.append(f"\nVERDICT (computed): best economy (lower is better): {econ}; "
-                         f"takes wickets most often (fewest balls per wicket): {strike}; most wickets: {most}.")
+            # Whole sentences with EVERY player's number, so the model can't swap one measure for
+            # another ("takes wickets more often" is balls per wicket, not the wicket count).
+            def each(key, fmt):
+                return "; ".join(f"{p} {fmt(v[key])}" for p, v in summary.items() if v[key] is not None)
+            lines.append("\nVERDICT (computed):")
+            lines.append(f"- More economical: {econ}. Economy: {each('economy', lambda x: f'{x:.2f}')}.")
+            if takers:
+                lines.append(f"- Takes wickets more often: {strike}, one every {takers[strike]:.1f} balls. "
+                             f"Balls per wicket: {each('per_wkt', lambda x: f'{x:.1f}')}.")
+            lines.append(f"- Most wickets in total: {most}. Wickets: {each('wickets', str)}.")
         else:
             sr = max(summary, key=lambda p: summary[p]["strike_rate"])
             most = max(summary, key=lambda p: summary[p]["runs"])
-            lines.append(f"\nVERDICT (computed): best strike rate (higher is better): {sr}; most runs: {most}.")
+            lines.append("\nVERDICT (computed):")
+            lines.append(f"- Scores faster: {sr}. Strike rate: "
+                         + "; ".join(f"{p} {v['strike_rate']:.1f}" for p, v in summary.items()) + ".")
+            lines.append(f"- Most runs: {most}. Runs: "
+                         + "; ".join(f"{p} {v['runs']}" for p, v in summary.items()) + ".")
 
     # ---- the chart: drawn from exactly the same numbers ----
     path = draw_chart(data, metric, skill, phase)

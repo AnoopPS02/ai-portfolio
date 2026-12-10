@@ -59,7 +59,8 @@ def setup(con):
             capped        BOOLEAN,
             base_price_cr DECIMAL(5, 2),
             overseas      BOOLEAN,
-            player_id     VARCHAR
+            player_id     VARCHAR,
+            bowling_style VARCHAR
         )""")
     con.execute("""
         CREATE OR REPLACE VIEW current_squad AS

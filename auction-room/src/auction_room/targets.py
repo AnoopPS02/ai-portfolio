@@ -23,6 +23,7 @@ import duckdb
 import pandas as pd
 
 from auction_room.auction import TEAMS, team_state
+from auction_room.prices import predictions_df
 from auction_room.team_needs import RECENT_FROM, SQUAD_SQL, TARGETS, roles_of
 
 TOP_N = 3     # candidates per role
@@ -53,6 +54,7 @@ bowl AS (
     GROUP BY ALL
 )
 SELECT a.player, a.overseas, a.base_price_cr::DOUBLE AS base_price_cr, a.set_no, a.specialism,
+       COALESCE(a.bowling_style, '') AS bowling_style,
        a.went_unsold,
        COALESCE(b.pp_balls_faced, 0)::INT      AS pp_balls_faced,
        COALESCE(b.pp_runs, 0)::INT             AS pp_runs,
@@ -77,6 +79,16 @@ RANK_BY = {
 }
 
 
+def bowl_type(style: str) -> str:
+    """'RIGHT ARM Off Spin' -> 'spin', 'LEFT ARM Fast Medium' -> 'pace', from the official list."""
+    s = (style or "").lower()
+    if any(w in s for w in ("spin", "orthodox", "unorthodox")):
+        return "spin"
+    if any(w in s for w in ("fast", "medium")):
+        return "pace"
+    return ""
+
+
 def _gaps(con, team: str) -> dict:
     squad = con.execute(SQUAD_SQL, [RECENT_FROM, team]).df()
     counts = {role: 0 for role in TARGETS}
@@ -96,11 +108,17 @@ def pool_with_roles(con) -> pd.DataFrame:
     df["econ"] = (6 * df.runs_conceded / df.balls_bowled.where(df.balls_bowled > 0)).round(2)
     df["death_econ"] = (6 * df.death_runs_conceded / df.death_balls_bowled.where(df.death_balls_bowled > 0)).round(2)
     df["roles"] = [roles_of(p) for p in df.itertuples()]
+    df["bowl_type"] = df.bowling_style.map(bowl_type)
     return df
 
 
-def target_table(con, team: str, role: str | None = None):
-    """(state, gaps, shortlist DataFrame, number of pool players with too little IPL data)."""
+def target_table(con, team: str, role: str | None = None, bowling: str | None = None,
+                 indian_only: bool = False, top_n: int = TOP_N):
+    """(state, gaps, shortlist DataFrame, number of pool players with too little IPL data).
+
+    bowling: 'pace' or 'spin' to keep only that kind of bowler (from the official list's styles);
+    indian_only: leave out overseas players, e.g. to keep a team's last overseas slot free.
+    """
     state = team_state(con, team)
     gaps = _gaps(con, team)
     if role:
@@ -110,31 +128,39 @@ def target_table(con, team: str, role: str | None = None):
         return state, gaps, pd.DataFrame(), 0
 
     buyable = pool[pool.base_price_cr <= state["max_bid"]]
-    if state["overseas_left"] <= 0:
+    if state["overseas_left"] <= 0 or indian_only:
         buyable = buyable[~buyable.overseas]
+    if bowling in ("pace", "spin"):
+        buyable = buyable[buyable.bowl_type == bowling]
 
     rows = []
     for gap_role, needed in gaps.items():
         col, higher, label, sample_col, sample_label = RANK_BY[gap_role]
-        fits = buyable[buyable.roles.apply(lambda r: gap_role in r)]
-        fits = fits.sort_values(col, ascending=not higher).head(TOP_N)
+        if buyable.empty:            # squad full or no money left: nobody to rank (and pandas
+            break                    # drops the columns when filtering an empty frame)
+        fits = buyable[buyable.roles.map(lambda r: gap_role in r).astype(bool)]
+        fits = fits.sort_values(col, ascending=not higher).head(top_n)
         for rank, p in enumerate(fits.itertuples(), 1):
             rows.append({"role": gap_role, "needs": needed, "rank": rank, "player": p.player,
                          "overseas": bool(p.overseas), "set": p.set_no, "base_cr": p.base_price_cr,
                          "measure": label, "value": getattr(p, col),
                          "sample": f"{getattr(p, sample_col)} {sample_label}",
-                         "unsold_earlier": bool(p.went_unsold)})
+                         "unsold_earlier": bool(p.went_unsold), "style": p.bowling_style.title()})
     no_data = int((pool.pp_balls_faced + pool.death_balls_faced + pool.balls_bowled == 0).sum())
-    return state, gaps, pd.DataFrame(rows), no_data
+    table = pd.DataFrame(rows)
+    if not table.empty:                       # add the price model's view, if it has been saved
+        table = table.merge(predictions_df(con), on="player", how="left")
+    return state, gaps, table, no_data
 
 
-def suggest_targets(con, team: str, role: str | None = None) -> str:
+def suggest_targets(con, team: str, role: str | None = None, bowling: str | None = None,
+                    indian_only: bool = False, top_n: int = TOP_N) -> str:
     team = team.upper().strip()
     if team not in TEAMS:
         return f"Unknown team '{team}'. Use one of: {', '.join(TEAMS)}."
     if role and role not in TARGETS:
         return f"Unknown role '{role}'. Use one of: {', '.join(TARGETS)}."
-    state, gaps, table, no_data = target_table(con, team, role)
+    state, gaps, table, no_data = target_table(con, team, role, bowling, indian_only, top_n)
 
     head = (f"NEXT TARGETS for {team} | purse left Rs {state['purse_left']:.2f} cr | "
             f"max bid now Rs {state['max_bid']:.2f} cr | slots left {state['slots_left']} | "
@@ -150,7 +176,8 @@ def suggest_targets(con, team: str, role: str | None = None) -> str:
 
     lines = [head,
              f"Ranked from {available} players still available. Stats are IPL {RECENT_FROM} onward. "
-             f"Prices shown are BASE prices, not what they will sell for."]
+             f"Base prices are the official minimums; 'likely' prices are the price model's estimates "
+             f"from past auctions, not certainties."]
     for gap_role, needed in gaps.items():
         if needed <= 0:
             continue
@@ -159,9 +186,14 @@ def suggest_targets(con, team: str, role: str | None = None) -> str:
         if part.empty:
             lines.append("  nobody available who fits this role and the budget")
         for p in part.itertuples():
-            tags = ", ".join(t for t in ["overseas" if p.overseas else "", "went unsold earlier" if p.unsold_earlier else ""] if t)
+            tags = ", ".join(t for t in [p.style if p.style else "", "overseas" if p.overseas else "Indian",
+                                         "went unsold earlier" if p.unsold_earlier else ""] if t)
+            price = ""
+            if "price_cr" in part and pd.notna(p.price_cr):
+                price = (f"; price model: {p.p_sold:.0%} chance to sell, likely Rs {p.price_cr:.2f} cr "
+                         f"(range {p.band_low_cr:.2f}-{p.band_high_cr:.2f})")
             lines.append(f"  {p.rank}. {p.player} ({tags + ', ' if tags else ''}set {p.set}, base Rs {p.base_cr:.2f} cr): "
-                         f"{p.measure} {p.value} from {p.sample}")
+                         f"{p.measure} {p.value} from {p.sample}{price}")
     lines.append(f"Not ranked: {no_data} available players with no IPL data since {RECENT_FROM} "
                  f"(mostly uncapped), so there is nothing to compare them on.")
     return "\n".join(lines)

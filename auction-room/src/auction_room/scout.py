@@ -15,6 +15,7 @@ import duckdb
 from pydantic import BaseModel, Field, ValidationError, field_validator
 
 from auction_room.llm import chat
+from auction_room.prices import auction_status
 from auction_room.tools import _find, get_player_stats
 
 DB = "data/auction_room.duckdb"
@@ -25,7 +26,8 @@ MAX_ATTEMPTS = 3
 Role = Literal["batsmen","bowler","opening batter", "death bowler", "powerplay specialist bowler", "pinch hitter", "batting allrounder", "bowling allrounder", "mystery spinner",
                 "middle-overs accelerator", "finisher", "wicketkeeper-batsman"]
 
-PriceBand = Literal["base price (under 1 cr)", "1-5 cr", "5-10 cr", "10-15 cr", "15+ cr"]
+# No price_band field any more: the model used to GUESS one ("10-15 cr" for a player who isn't even
+# in the auction). Price now comes from the trained price model, added by code in get_scout_report.
 
 
 class Evidence(BaseModel):
@@ -47,7 +49,6 @@ class PlayerScoutReport(BaseModel):
     role: Role
     strengths: list[Evidence] = Field(min_length=1, max_length=3)
     risks: list[Evidence] = Field(min_length=1, max_length=3)
-    price_band: PriceBand
     #summary: str = Field(max_length=300, description="2 sentences, under 300 characters")
     summary: str = Field(description="Exactly 2 short sentences.")
 
@@ -97,7 +98,6 @@ Write a scout report using ONLY the stats provided.
 - "batting allrounder" only for batters who also bowled at least 50 legal balls per season recently.
 - A player whose bowling workload is much larger than his batting is a bowler: use a bowling role.
 - "finisher" only if death_balls_faced is at least 10 and death_strike_rate is at least 130 in recent seasons
-- price_band is your judgment; there is no auction price data in the stats.
 - Reply with JSON matching the schema, nothing else."""
 
 
@@ -162,7 +162,8 @@ def get_scout_report(con, name: str) -> str:
         report = scout_report(con, player_id, player_name)
     except RuntimeError as e:          # all retries failed inside scout_report
         return f"Could not produce a valid scout report for {player_name}: {e}"
-    return report.model_dump_json()    # the validated object, back to text for the model
+    # The model judged the cricket; code adds the auction facts (retained / pool / model price)
+    return report.model_dump_json() + "\n" + auction_status(con, player_id)
 
 
 GET_SCOUT_REPORT = {
@@ -174,7 +175,8 @@ GET_SCOUT_REPORT = {
         #   - use it ONLY when the user asks to scout / evaluate / assess a player for the auction
         #   - it is slow (it runs its own model call), so don't use it for simple stat questions
         "description": (
-            "Returns role, strengths and risks with evidence, price band, summary for one player."
+            "Returns role, strengths and risks with evidence, a summary, and the player's 2027 auction status "
+            "(retained, or in the pool with the price model's estimate) for one player. "
             "use it ONLY when the user asks to scout / evaluate / assess a player for the auction."
             "it is slow (it runs its own model call), so don't use it for simple stat questions."
         ),
