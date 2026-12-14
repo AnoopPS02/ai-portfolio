@@ -30,8 +30,8 @@ from auction_room.auction import (MIN_BID_CR, OVERSEAS_MAX, SQUAD_MAX, TEAMS, al
                                   recent_events, record_sale, record_unsold, setup, team_state, undo_last)
 from auction_room.plan import team_facts
 from auction_room.prices import predictions_df, price_text
-from auction_room.rehearsal import simulate_lot
-from auction_room.targets import suggest_targets, target_table
+from auction_room.rehearsal import AUCTION_OVER, simulate_lot
+from auction_room.targets import CROWDED, depth_plan, squad_mix, suggest_targets, target_table
 from auction_room.team_needs import RECENT_FROM, SQUAD_SQL, roles_of
 from auction_room.tools import _find
 
@@ -75,6 +75,47 @@ def md(text: str) -> str:
     return text.replace("\n", "  \n")                      # markdown: keep line breaks (Sources list)
 
 
+def shortlist_question(team, bowling, indian_only, exclude, asked):
+    """suggest_targets isn't one of the model's tools (an 8th tool hurt the evals), so code runs it
+    and puts the shortlist IN the question. The model only has to explain it. It gets 6 per role,
+    so a follow-up like "not those two, who else?" can be answered from the same list."""
+    shortlist = suggest_targets(connection().cursor(), team, bowling=bowling,
+                                indian_only=indian_only, top_n=6, exclude=exclude)
+    return (f"Here is {team}'s shortlist from the live auction data:\n{shortlist}\n\n"
+            f"Question: {asked}\n"
+            f"Answer in a few sentences, starting with the top 2-3 players {team} should go for. "
+            f"Rules: use only these players and numbers. Never suggest a player already in {team}'s "
+            f"squad. If the list says NO ROLE GAPS, say so first and present the players as depth "
+            f"options, thinnest area first. If the list has no players, say there is nobody to target. "
+            f"Each player's warnings are on HIS line only: "
+            f"never move a warning to another player. Don't put a player marked NOT RECOMMENDED or "
+            f"PROBABLY TOO EXPENSIVE in your top picks; mention why if you name him. When a player's "
+            f"numbers are from OUTSIDE THE IPL, say so. Mention each pick's bowling style. Base prices "
+            f"are official; 'likely' prices are estimates. If I push back on a player, suggest others "
+            f"from this same list instead of repeating him.")
+
+
+TARGET_WORDS = re.compile(r"\b(targets?|shortlist|go for|go after)\b|\bwho should\b.{0,25}\b(buy|sign|bid on|get)\b",
+                          re.I)
+
+
+def route_target_question(question, team):
+    """A typed question like "Who should CSK target next?" gets the same shortlist as the Explain
+    button: without it the model can't see the targets and answers vaguely ("a frontline bowler")."""
+    if not TARGET_WORDS.search(question):
+        return question
+    named = [t for t in TEAMS if re.search(rf"\b{t}\b", question.upper())]
+    if len(named) > 1:                        # "CSK vs MI": not a shortlist question
+        return question
+    team = named[0] if named else team
+    q = question.lower()
+    bowling = "spin" if "spin" in q else "pace" if any(w in q for w in ("pace", "seam", "fast")) else None
+    return shortlist_question(team, bowling, "indian" in q, tuple(ss.get("not_for_us", ())), question)
+
+
+if ss.pop("stop_auto", False):           # the mock finished: Auto-play off (allowed: toggle not drawn yet)
+    ss.auto = False
+
 # ---------------------------------------------------------------- read the chat box FIRST
 # st.chat_input in the main page (not inside tabs/columns) is pinned to the bottom, like a chat app.
 # Reading it before anything else lets this same run lock the controls while it answers.
@@ -83,7 +124,7 @@ if ss.get("view", "💬 Ask") == "💬 Ask":
     question = st.chat_input(f"Ask about {ss.get('team', 'CSK')}, a player, or the auction…",
                              disabled=ss.pending is not None)
 if question and ss.pending is None:
-    ss.pending = question
+    ss.pending = route_target_question(question, ss.get("team", "CSK"))
     ss.shown.append({"role": "user", "text": question})
 busy = ss.pending is not None
 
@@ -111,7 +152,10 @@ with st.sidebar:
 
     gaps = team_facts(con, team)["gaps"]
     st.markdown("**Role gaps**")
-    if gaps:
+    if gaps and squad >= SQUAD_MAX:
+        st.markdown(f"- squad full ({SQUAD_MAX}/{SQUAD_MAX}); still short of: "
+                    + ", ".join(f"{role} ×{n}" for role, n in gaps.items()))
+    elif gaps:
         for role, n in gaps.items():
             st.markdown(f"- {role}: needs **{n}** more")
     else:
@@ -120,10 +164,12 @@ with st.sidebar:
     with st.expander(f"Current squad ({squad})"):
         sq = con.execute(SQUAD_SQL, [RECENT_FROM, team]).df()
         sq["roles"] = [", ".join(roles_of(p)) or "–" for p in sq.itertuples()]
-        st.dataframe(sq[["player", "overseas", "acquired", "roles"]], hide_index=True, width="stretch")
+        sq["bowls"] = [p.bowling_style.title() if p.specialism in ("BOWLER", "ALL-ROUNDER") else ""
+                       for p in sq.itertuples()]
+        st.dataframe(sq[["player", "overseas", "acquired", "roles", "bowls"]], hide_index=True, width="stretch")
 
 # ---------------------------------------------------------------- main area
-view = st.radio("View", ["💬 Ask", "🔨 Live auction", "🧢 Player card"], key="view", horizontal=True,
+view = st.radio("View", ["💬 Ask", "🔨 Live auction", "📋 Sold players", "🧢 Player card"], key="view", horizontal=True,
                 label_visibility="collapsed", disabled=busy)
 
 
@@ -161,25 +207,17 @@ def on_mock(n):
         start = time.time()
         msg = simulate_lot(connection().cursor(), ss.rng)
         ss.mock_log.insert(0, f"{msg}  ({time.time() - start:.1f}s)")
-        if msg.startswith("Every player"):
+        if msg.startswith(AUCTION_OVER):
             # Not ss.auto = False: 'auto' belongs to the Auto-play toggle, and Streamlit won't let
             # code change a widget's value once it's drawn. A separate flag stops the timer instead.
             ss.mock_done = True
+            ss.stop_auto = True          # switched off at the top of the next run, before the toggle exists
             break
 
 
-def on_explain(team, bowling, indian_only):
-    # suggest_targets isn't one of the model's tools (an 8th tool hurt the evals), so code runs it
-    # and puts the shortlist IN the question. The model only has to explain it. It gets 6 per role,
-    # so a follow-up like "not those two, who else?" can be answered from the same list.
-    shortlist = suggest_targets(connection().cursor(), team, bowling=bowling,
-                                indian_only=indian_only, top_n=6)
-    q = (f"Here is {team}'s shortlist from the live auction data:\n{shortlist}\n\n"
-         f"In a few sentences, explain who {team} should target next and why, starting with the top "
-         f"2-3. Mention each one's bowling style. Use only these players and numbers. Base prices are "
-         f"official; 'likely' prices are estimates. If I push back on a player, suggest others from "
-         f"this same list instead of repeating him.")
-    ss.pending = q
+def on_explain(team, bowling, indian_only, exclude):
+    ss.pending = shortlist_question(team, bowling, indian_only, exclude,
+                                    f"Who should {team} target next, and why?")
     ss.shown.append({"role": "user", "text": f"Who should {team} target next, and why?"})
     ss.view = "💬 Ask"
 
@@ -251,7 +289,12 @@ elif view == "🔨 Live auction":
                                           else "no estimate for this player"))
         buyer = st.selectbox("Bought by", TEAMS, index=None, placeholder="Team", key="live_team")
         base = float(p.base) if p else MIN_BID_CR
-        price = st.number_input("Price (₹ cr)", min_value=base, value=base, step=0.05, format="%.2f")
+        # min_value is the auction minimum, NOT the player's base: with min_value=base Streamlit quietly
+        # snapped a lower price up to base and Sold recorded it. Now a wrong price reaches record_sale,
+        # which refuses it with a clear message.
+        price = st.number_input("Price (₹ cr)", min_value=MIN_BID_CR, value=base, step=0.05, format="%.2f")
+        if p and price < base:
+            st.caption(f":red[Below {p.player}'s base price of ₹{base:.2f} cr: Sold will be refused.]")
         b1, b2, b3 = st.columns(3)
         b1.button("✅ Sold", type="primary", width="stretch", disabled=not (p and buyer),
                   on_click=on_sold, args=(p.player if p else "", buyer, price))
@@ -268,7 +311,8 @@ elif view == "🔨 Live auction":
             st.toggle("Auto-play", key="auto", disabled=busy)
             st.slider("Seconds per lot", 2, 30, 8, key="auto_secs", disabled=not ss.get("auto"))
             if ss.get("mock_done"):
-                st.success("Mock auction finished: every player has come up once. Turn Auto-play off.")
+                st.success("Mock auction over: see the last message below. Reset with "
+                           "uv run python -m auction_room.auction --reset before the real thing.")
             for line in ss.get("mock_log", [])[:6]:
                 st.caption(line)
 
@@ -293,29 +337,55 @@ elif view == "🔨 Live auction":
         bowling = f1.radio("Bowlers", ["any", "pace", "spin"], horizontal=True, key="f_bowling")
         indian_only = f2.toggle("Indian players only", key="f_indian",
                                 help="Keep the last overseas slot free, or when you already have enough overseas players")
+        # "Not for us": the person's judgment beats the stats. Hidden players stay hidden for the
+        # whole session (all teams), and the list refills with the next options.
+        not_for_us = st.multiselect("Not for us (hide these players)", sorted(avail.player),
+                                    key="not_for_us", placeholder="e.g. a player you've ruled out")
         state, gaps, table, no_data = target_table(con, team, bowling=None if bowling == "any" else bowling,
-                                                   indian_only=indian_only)
+                                                   indian_only=indian_only, exclude=not_for_us)
+        mix = squad_mix(con, team)
+        st.caption(f"{team}'s bowlers now: " + " · ".join(
+            f"**{kind} {len(ps)}** ({sum(o for _, o in ps)} overseas: "
+            f"{', '.join(n for n, o in ps if o) or 'none'})" for kind, ps in mix.items())
+            + f" · overseas bowlers of a type {team} already has {CROWDED}+ of are ranked last")
         open_gaps = {r: n for r, n in gaps.items() if n > 0}
         st.caption("Role gaps: " + (", ".join(f"{r} ×{n}" for r, n in open_gaps.items()) or "none")
-                   + " · ranked by recent IPL numbers (2025 onward) · 'likely' and 'range' are the price "
-                     "model's estimates from past auctions")
+                   + " · IPL 2025 onward, 2026 counted double; 2026 regulars (5+ games) ranked first · "
+                     "'likely' and 'range' are the price model's estimates")
+        if not table.empty and "depth" in table and bool(table["depth"].any()):
+            _, _, note = depth_plan(con, team)
+            st.info(f"**{team} has no role gaps**: every role is covered. Showing **depth options** "
+                    f"(backups, not needs), thinnest area first. {note}")
         if table.empty:
-            st.info("Nobody to suggest: no open role gaps, no pool loaded, or nobody fits the budget.")
+            if state["slots_left"] <= 0:
+                why = f"{team}'s squad is full ({SQUAD_MAX}/{SQUAD_MAX}): nobody left to buy."
+            elif state["max_bid"] < MIN_BID_CR:
+                why = f"{team} can't afford anyone: max bid ₹{state['max_bid']:.2f} cr is below the ₹0.30 cr minimum."
+            elif not open_gaps:
+                why = f"{team} has no open role gaps: any further buy is depth, not a need."
+            elif avail.empty:
+                why = "No auction pool loaded, or everyone has been sold."
+            else:
+                why = "Nobody available fits these filters and the budget. Try 'any' or switch off 'Indian players only'."
+            st.info(why)
         else:
             show = table.assign(stat=table["value"].astype(str) + " " + table["measure"]
                                 + " (" + table["sample"].str.split().str[0] + " balls)")
-            cols = ["role", "player", "style", "overseas", "base_cr", "stat"]
+            cols = ["role", "player", "flags", "age", "games_2026", "style", "overseas", "base_cr", "stat",
+                    "other_t20"]
             if "price_cr" in show:                       # the price model's columns
                 show["chance to sell"] = (show.p_sold * 100).round().astype("Int64").astype(str) + "%"
                 show["likely (cr)"] = show.price_cr
                 show["range (cr)"] = show.band_low_cr.map("{:.2f}".format) + "–" + show.band_high_cr.map("{:.2f}".format)
                 cols += ["chance to sell", "likely (cr)", "range (cr)"]
             show = show[cols + ["unsold_earlier"]]
-            show = show.rename(columns={"base_cr": "base (cr)", "unsold_earlier": "unsold earlier"})
+            show = show.rename(columns={"base_cr": "base (cr)", "unsold_earlier": "unsold earlier",
+                                        "games_2026": "2026 games", "other_t20": "outside the IPL"})
             st.dataframe(show, hide_index=True, width="stretch")
-        st.caption(f"Not ranked: {no_data} available players with no recent IPL data (mostly uncapped).")
+        st.caption(f"Not ranked: {no_data} available players with no recent IPL or other T20 data. "
+                   "'Outside the IPL' numbers (SMAT, overseas T20 leagues, T20Is between Test nations) aren't comparable with IPL numbers.")
         st.button(f"💬 Ask Auction Room to explain {team}'s next targets", on_click=on_explain,
-                  args=(team, None if bowling == "any" else bowling, indian_only))
+                  args=(team, None if bowling == "any" else bowling, indian_only, tuple(not_for_us)))
 
     @st.fragment(run_every=ss.get("auto_secs", 8)
                  if ss.get("auto") and not busy and not ss.get("mock_done") else None)
@@ -325,6 +395,88 @@ elif view == "🔨 Live auction":
             on_mock(1)
             st.rerun()
     autoplay()
+
+elif view == "📋 Sold players":
+    sold = con.execute("""
+        SELECT s.sold_at, s.player, s.team, s.price_cr::DOUBLE AS price, p.base_price_cr::DOUBLE AS base,
+               s.overseas, COALESCE(p.specialism, '') AS role, COALESCE(p.bowling_style, '') AS style,
+               p.set_no AS set
+        FROM auction_sales s LEFT JOIN auction_pool p ON lower(p.player) = lower(s.player)
+        ORDER BY s.sale_id""").df()
+    if sold.empty:
+        st.info("Nobody sold yet. Sales recorded in 🔨 Live auction (or by the mock auction) show up here.")
+    else:
+        preds = predictions_df(con)
+        if not preds.empty:
+            sold = sold.merge(preds[["player", "price_cr"]].rename(columns={"price_cr": "likely"}),
+                              on="player", how="left")
+        st.subheader(f"Sold so far: {len(sold)} players")
+
+        f1, f2, f3 = st.columns([2, 2, 1])
+        teams_f = f1.multiselect("Teams", TEAMS, key="s_teams", placeholder="All teams")
+        roles = sorted(r for r in sold.role.unique() if r)
+        roles_f = f2.multiselect("Role", roles, key="s_roles", placeholder="All roles")
+        who = f3.radio("Players", ["All", "Indian", "Overseas"], key="s_who")
+        g1, g2 = st.columns([3, 2])
+        top = float(max(sold.price.max(), 0.5))
+        lo, hi = g1.slider("Price (₹ cr)", 0.0, top, (0.0, top), step=0.05, key="s_price")
+        name_f = g2.text_input("Player name contains", key="s_name", placeholder="e.g. Chahar")
+
+        view_df = sold[(sold.price >= lo) & (sold.price <= hi)]
+        if teams_f:
+            view_df = view_df[view_df.team.isin(teams_f)]
+        if roles_f:
+            view_df = view_df[view_df.role.isin(roles_f)]
+        if who != "All":
+            view_df = view_df[view_df.overseas == (who == "Overseas")]
+        if name_f:
+            view_df = view_df[view_df.player.str.contains(name_f, case=False, regex=False)]
+
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("Players", len(view_df))
+        m2.metric("Spent (₹ cr)", f"{view_df.price.sum():.2f}")
+        m3.metric("Highest (₹ cr)", f"{view_df.price.max():.2f}" if len(view_df) else "–",
+                  view_df.loc[view_df.price.idxmax(), "player"] if len(view_df) else None, delta_color="off")
+        m4.metric("At base price", f"{int((view_df.price <= view_df.base).sum())} of {len(view_df)}")
+
+        show = view_df.assign(
+            time=view_df.sold_at.dt.strftime("%H:%M"),
+            times_base=(view_df.price / view_df.base).round(1),
+            overseas=view_df.overseas.map({True: "overseas", False: "Indian"}),
+            style=view_df["style"].str.title())
+        cols = ["player", "team", "price", "base", "times_base"]
+        if "likely" in show:
+            show["vs model"] = (show.price - show.likely).round(2)
+            cols += ["likely", "vs model"]
+        cols += ["overseas", "role", "style", "set", "time"]
+        st.dataframe(show.sort_values("price", ascending=False)[cols].rename(columns={
+                         "price": "price (cr)", "base": "base (cr)", "times_base": "× base",
+                         "likely": "model's likely (cr)", "vs model": "vs model (cr)"}),
+                     hide_index=True, width="stretch")
+        st.caption("Sorted by price; click a column header to re-sort. '× base' = price ÷ base price. "
+                   "'vs model' = price minus the price model's likely estimate (+ = paid more than expected).")
+        st.download_button("⬇️ Download as CSV", sold.to_csv(index=False).encode(), "sold_players.csv",
+                           "text/csv", help="All sales, unfiltered: handy for scoring the predictions after the auction")
+
+        st.markdown("**By team**")
+        by_team = (sold.groupby("team")
+                   .agg(bought=("player", "count"), spent_cr=("price", "sum"), highest_cr=("price", "max"),
+                        overseas=("overseas", "sum"))
+                   .reindex(TEAMS).fillna(0))
+        by_team["biggest buy"] = [sold[sold.team == t].sort_values("price").player.iloc[-1]
+                                  if (sold.team == t).any() else "" for t in by_team.index]
+        left = {x["team"]: x["purse_left"] for x in all_states(con)}
+        by_team["purse left (cr)"] = [left.get(t) for t in by_team.index]
+        by_team = by_team.astype({"bought": int, "overseas": int}).rename(
+            columns={"spent_cr": "spent (cr)", "highest_cr": "highest (cr)"})
+        st.dataframe(by_team.reset_index(names="team"), hide_index=True, width="stretch")
+
+    unsold = con.execute("""
+        SELECT player, COUNT(*) AS times_unsold, strftime(max(unsold_at), '%H:%M') AS last_time
+        FROM auction_unsold GROUP BY player ORDER BY max(unsold_at) DESC""").df()
+    with st.expander(f"Unsold so far ({len(unsold)})"):
+        st.dataframe(unsold.rename(columns={"times_unsold": "times unsold", "last_time": "last time"}),
+                     hide_index=True, width="stretch")
 
 else:
     name = st.text_input("Player name", placeholder="e.g. Virat Kohli, Bumrah")

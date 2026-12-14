@@ -22,11 +22,13 @@ Run the self-test:  uv run python -m auction_room.auction
 Wipe a rehearsal:   uv run python -m auction_room.auction --reset
 """
 import sys
+from pathlib import Path
 
 import duckdb
 
 SQUAD_MIN, SQUAD_MAX, OVERSEAS_MAX = 18, 25, 8
 MIN_BID_CR = 0.30
+RETAINED_STYLES_CSV = "data/raw/auction/retained_styles_2027.csv"   # specialism + batting/bowling style
 TEAMS = ["CSK", "DC", "GT", "KKR", "LSG", "MI", "PBKS", "RCB", "RR", "SRH"]
 
 
@@ -60,14 +62,32 @@ def setup(con):
             base_price_cr DECIMAL(5, 2),
             overseas      BOOLEAN,
             player_id     VARCHAR,
-            bowling_style VARCHAR
+            bowling_style VARCHAR,
+            age           DOUBLE,
+            ipl_caps      INTEGER,
+            last_team     VARCHAR,
+            last_season_games INTEGER,
+            state         VARCHAR
         )""")
+    # Styles of the retained players (the auction pool has its own, from the official list).
+    # Read from the CSV on every start, so an edit to the CSV only needs an app restart.
+    con.execute("""
+        CREATE TABLE IF NOT EXISTS retained_styles (
+            team VARCHAR, player VARCHAR, specialism VARCHAR, batting VARCHAR, bowling VARCHAR, source VARCHAR
+        )""")
+    if Path(RETAINED_STYLES_CSV).exists():
+        con.execute(f"""
+            CREATE OR REPLACE TABLE retained_styles AS
+            SELECT * FROM read_csv('{RETAINED_STYLES_CSV}', header = true, all_varchar = true)""")
     con.execute("""
         CREATE OR REPLACE VIEW current_squad AS
-        SELECT team, player, overseas, player_id, 'retained' AS acquired, NULL::DECIMAL(6, 2) AS price_cr
-        FROM retained
+        SELECT r.team, r.player, r.overseas, r.player_id, 'retained' AS acquired, NULL::DECIMAL(6, 2) AS price_cr,
+               COALESCE(st.specialism, '') AS specialism, COALESCE(st.bowling, '') AS bowling_style
+        FROM retained r
+        LEFT JOIN retained_styles st ON st.team = r.team AND lower(st.player) = lower(r.player)
         UNION ALL
-        SELECT s.team, s.player, s.overseas, p.player_id, 'bought', s.price_cr
+        SELECT s.team, s.player, s.overseas, p.player_id, 'bought', s.price_cr,
+               COALESCE(p.specialism, ''), COALESCE(p.bowling_style, '')
         FROM auction_sales s
         LEFT JOIN auction_pool p ON lower(p.player) = lower(s.player)
         """)

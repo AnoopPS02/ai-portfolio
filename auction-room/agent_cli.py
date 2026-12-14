@@ -10,6 +10,7 @@ import re
 
 from datetime import date
 from auction_room import news
+from auction_room.auction import setup
 
 from auction_room.llm import chat
 from auction_room.tools import REGISTRY, TOOLS
@@ -172,6 +173,8 @@ def run_turn(con, messages) -> str:
 
 
 def main():
+    with duckdb.connect(DB) as rw:           # views up to date with the code, even if the app hasn't run since an update
+        setup(rw)
     con = duckdb.connect(DB, read_only=True)
     messages = [{"role": "system", "content": SYSTEM_PROMPT}]
     print("Auction Room agent. Ask about any IPL player (or 'quit').\n")

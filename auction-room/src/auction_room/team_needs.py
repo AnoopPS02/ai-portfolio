@@ -34,7 +34,7 @@ bowl AS (
     FROM recent
     GROUP BY ALL
 )
-SELECT r.player, r.overseas, r.acquired,
+SELECT r.player, r.overseas, r.acquired, r.specialism, r.bowling_style,
        COALESCE(b.pp_balls_faced, 0)::INT     AS pp_balls_faced,
        COALESCE(b.death_balls_faced, 0)::INT  AS death_balls_faced,
        COALESCE(w.balls_bowled, 0)::INT       AS balls_bowled,
@@ -70,6 +70,37 @@ def roles_of(p) -> list[str]:
     return roles
 
 
+def bowl_type(style: str) -> str:
+    """'RIGHT ARM Off Spin' -> 'spin', 'LEFT ARM Fast Medium' -> 'pace', from the official list."""
+    s = (style or "").lower()
+    if any(w in s for w in ("spin", "orthodox", "unorthodox")):
+        return "spin"
+    if any(w in s for w in ("fast", "medium")):
+        return "pace"
+    return ""
+
+
+def bowling_mix(squad) -> dict:
+    """{'spin': [(player, overseas), ...], 'pace': [...]}: the squad's real bowlers by type.
+    A real bowler = listed as bowler/all-rounder, or bowled a frontline workload since 2025
+    (part-timers like a batter who 'bowls off spin' on paper don't count)."""
+    mix = {"spin": [], "pace": []}
+    for p in squad.itertuples():
+        kind = bowl_type(p.bowling_style)
+        if kind and (p.specialism in ("BOWLER", "ALL-ROUNDER") or "frontline bowler" in roles_of(p)):
+            mix[kind].append((p.player, bool(p.overseas)))
+    return mix
+
+
+def mix_text(mix: dict) -> str:
+    parts = []
+    for kind, players in mix.items():
+        names = ", ".join(n + (" (overseas)" if o else "") for n, o in players) or "none"
+        parts.append(f"{kind} {len(players)} ({sum(o for _, o in players)} overseas): {names}")
+    return ("SPIN/PACE BALANCE (bowling styles only, to choose between spin and pace; this does NOT "
+            "change the ROLE GAPS, which are the team's needs): " + " | ".join(parts))
+
+
 def get_team_needs(con, team: str) -> str:
     team = team.upper().strip()
     if team not in TEAMS:
@@ -85,6 +116,8 @@ def get_team_needs(con, team: str) -> str:
         for r in roles:
             counts[r] += 1
         tag = (" (overseas)" if p.overseas else "") + (" (bought at this auction)" if p.acquired == "bought" else "")
+        if p.bowling_style and p.specialism in ("BOWLER", "ALL-ROUNDER"):
+            tag += f" [bowls {p.bowling_style.lower()}]"
         #lines.append(f"- {p.player}{tag}: {', '.join(roles) or 'no recent IPL workload'}")
         workload = (f"pp faced {p.pp_balls_faced}, death faced {p.death_balls_faced}, "
                     f"bowled {p.balls_bowled}, death bowled {p.death_balls_bowled}")
@@ -102,6 +135,7 @@ def get_team_needs(con, team: str) -> str:
         f"overseas: {overseas}/{OVERSEAS_MAX} (overseas slots left: {OVERSEAS_MAX - overseas})",
         f"Roles judged from IPL seasons {RECENT_FROM} onward; uncapped players have no workload yet.",
         "ROLE GAPS: " + ("; ".join(gaps) if gaps else "none"),
+        mix_text(bowling_mix(squad)),
         "CURRENT SQUAD (already at this team; NOT auction targets):",
         *lines,
     ])

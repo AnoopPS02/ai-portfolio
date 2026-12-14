@@ -142,14 +142,32 @@ def compare_players(con, names: list[str], skill: str = "bowling", phase: str = 
     return "\n".join(lines)
 
 
+CHART_MIN_BALLS = 18          # 3 overs: fewer balls than this in a season is too few to plot as a trend
+
+
+def _ymax(solid: pd.DataFrame, metric: str) -> float:
+    """Top of the useful range: the highest well-sampled value plus some headroom."""
+    return float(solid[metric].max()) * 1.15 if not solid.empty else float("inf")
+
+
 def draw_chart(data: pd.DataFrame, metric: str, skill: str, phase: str) -> Path:
     CHARTS.mkdir(parents=True, exist_ok=True)
     fig, ax = plt.subplots(figsize=(7, 4))
+    # Seasons with very few balls (e.g. 6 balls at the death) are noise: draw them faded and
+    # unconnected, and leave them out of the axis range so one silly number can't squash the chart.
+    solid = data[data["balls"] >= CHART_MIN_BALLS]
     for pname, g in data.groupby("player", sort=False):
-        ax.plot(g["season"], g[metric], marker="o", label=pname)
+        ok = g[g["balls"] >= CHART_MIN_BALLS]
+        line, = ax.plot(ok["season"], ok[metric], marker="o", label=pname)
+        tiny = g[g["balls"] < CHART_MIN_BALLS]
+        ax.plot(tiny["season"], tiny[metric].clip(upper=_ymax(solid, metric)), marker="o", linestyle="none",
+                color=line.get_color(), alpha=0.3)
         for _, r in g.iterrows():                       # show the sample size on every point
-            ax.annotate(f"{int(r['balls'])}b", (r["season"], r[metric]),
-                        textcoords="offset points", xytext=(0, 7), ha="center", fontsize=8)
+            small = r["balls"] < CHART_MIN_BALLS
+            ax.annotate(f"{int(r['balls'])}b" + (" (too few)" if small else ""),
+                        (r["season"], min(r[metric], _ymax(solid, metric))),
+                        textcoords="offset points", xytext=(0, 7), ha="center", fontsize=8,
+                        alpha=0.5 if small else 1)
     label = "Economy (lower is better)" if metric == "economy" else "Strike rate (higher is better)"
     ax.set(title=f"{skill.title()} in {phase} overs: {' vs '.join(data['player'].unique())}",
            xlabel="Season", ylabel=label)

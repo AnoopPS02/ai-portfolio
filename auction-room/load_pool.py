@@ -74,8 +74,13 @@ def main():
     raw["player_id"] = ids
 
     raw["bowling_style"] = raw.get("bowling", pd.Series(dtype=str)).fillna("")
+    raw["age"] = pd.to_numeric(raw.get("age"), errors="coerce")
+    raw["last_team"] = raw.get("team_2026", pd.Series(dtype=str)).fillna("")
+    # IPL games in the last season, from the official list (blank = didn't play)
+    raw["last_season_games"] = pd.to_numeric(raw.get("ipl_2026_games"), errors="coerce").fillna(0).astype(int)
+    raw["state"] = raw.get("state", pd.Series(dtype=str)).fillna("")      # e.g. KCA = Kerala
     pool_df = raw[["set_no", "player", "country", "specialism", "capped", "base_price_cr", "overseas",
-                   "player_id", "bowling_style"]]
+                   "player_id", "bowling_style", "age", "ipl_caps", "last_team", "last_season_games", "state"]]
     con.execute("CREATE OR REPLACE TABLE auction_pool AS SELECT * FROM pool_df")
 
     # ---- checks against the official numbers ----
